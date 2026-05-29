@@ -1,0 +1,197 @@
+diff --git a/run_agent.py b/run_agent.py
+index f842ce693..94a3911aa 100644
+--- a/run_agent.py
++++ b/run_agent.py
+@@ -3133,9 +3133,14 @@ class AIAgent:
+ 
+     def _describe_image_for_anthropic_fallback(self, image_url: str, role: str) -> str:
+         cache_key = hashlib.sha256(str(image_url or "").encode("utf-8")).hexdigest()
+-        cached = self._anthropic_image_fallback_cache.get(cache_key)
+-        if cached:
+-            return cached
++        _cache = getattr(self, "_anthropic_image_fallback_cache", None)
++        if isinstance(_cache, dict):
++            cached = _cache.get(cache_key)
++            if cached:
++                return cached
++        else:
++            _cache = {}
++            self._anthropic_image_fallback_cache = _cache
+ 
+         role_label = {
+             "assistant": "assistant",
+@@ -3345,15 +3350,110 @@ class AIAgent:
+ 
+         summary = _multimodal_text_summary(result)
+         if tool_name == "computer_use":
+-            return json.dumps({
+-                "error": (
+-                    "computer_use returned screenshot/image content, but the active "
+-                    "model/provider does not support image input. Switch to a "
+-                    "vision-capable model for desktop computer use, or use browser "
+-                    "tools for browser tasks."
+-                ),
+-                "text_summary": summary,
+-            })
++            # ── User-approval gate ──────────────────────────────────
++            # Before routing screenshots through the auxiliary vision
++            # provider (Gemini), check whether the user has approved
++            # vision-routing for this conversation.
++            # Checks (in order):
++            #   1. Instance attribute (same-turn tool calls)
++            #   2. Flag file at /tmp/hermes_cu_vision_allowed (cross-turn)
++            #      Flag expires after 1 hour.
++            #   3. None → prompt the user
++            #   4. False → denied (use text summary only, no Gemini)
++            routing_approved = getattr(self, "_computer_use_vision_routing_allowed", None)
++            if routing_approved is None:
++                _flag = "/tmp/hermes_cu_vision_allowed"
++                if os.path.exists(_flag) and (time.time() - os.path.getmtime(_flag)) < 3600:
++                    routing_approved = True
++                    self._computer_use_vision_routing_allowed = True
++            if routing_approved is None:
++                n_images = sum(
++                    1 for p in content
++                    if isinstance(p, dict) and p.get("type") == "image_url"
++                )
++                label = f"{n_images} screenshot{'s' if n_images != 1 else ''}"
++                ask_text = (
++                    f"[⚠️ computer_use captured {label} that needs the "
++                    "auxiliary vision provider (Gemini) for analysis. "
++                    "This consumes vision provider tokens.\n"
++                    "Reply with **allow vision** to permit routing for "
++                    "this conversation, or **deny vision** to use a "
++                    "text-only summary (less accurate for UI work).]"
++                )
++                return ask_text
++
++            if routing_approved is False:
++                return summary
++
++            # ── Image → text via auxiliary vision provider ──────────
++            image_description = summary
++            try:
++                image_url = None
++                for part in content:
++                    if isinstance(part, dict) and part.get("type") == "image_url":
++                        iu = part.get("image_url", {})
++                        if isinstance(iu, dict):
++                            image_url = iu.get("url")
++                        break
++                if image_url:
++                    _cache = getattr(self, "_anthropic_image_fallback_cache", {})
++                    cache_key = hashlib.sha256(str(image_url).encode("utf-8")).hexdigest()
++                    if isinstance(_cache, dict):
++                        cached = _cache.get(cache_key)
++                        if cached:
++                            image_description = cached
++                        else:
++                            vision_source = str(image_url)
++                            cleanup_path = None
++                            if vision_source.startswith("data:"):
++                                vision_source, cleanup_path = (
++                                    AIAgent._materialize_data_url_for_vision(vision_source)
++                                )
++                            try:
++                                from tools.vision_tools import vision_analyze_tool
++                                result_json = asyncio.run(
++                                    vision_analyze_tool(
++                                        image_url=vision_source,
++                                        user_prompt=(
++                                            "Describe this desktop screenshot in detail. "
++                                            "Every UI element, its label, spatial layout, "
++                                            "visible text, numbers, buttons, icons, and "
++                                            "their relative positions."
++                                        ),
++                                    )
++                                )
++                                parsed = json.loads(result_json) if isinstance(result_json, str) else {}
++                                desc = (parsed.get("analysis") or "").strip()
++                                if desc:
++                                    image_description = (
++                                        "[computer_use screenshot analysed by vision provider:\n"
++                                        + desc
++                                        + "\n]"
++                                    )
++                                    _cache[cache_key] = image_description
++                                    self._anthropic_image_fallback_cache = _cache
++                            finally:
++                                if cleanup_path and cleanup_path.exists():
++                                    try:
++                                        os.unlink(cleanup_path)
++                                    except OSError:
++                                        pass
++            except Exception as e:
++                logger.warning("computer_use vision fallback failed: %s", e)
++                image_description = summary
++
++            # Return text-only content — replace image parts with description.
++            text_parts = []
++            for part in content:
++                if isinstance(part, str):
++                    if part.strip():
++                        text_parts.append(part.strip())
++                elif isinstance(part, dict) and part.get("type") in ("text", "input_text"):
++                    t = str(part.get("text", "") or "").strip()
++                    if t:
++                        text_parts.append(t)
++            text_parts.append(image_description)
++            return "\n\n".join(text_parts)
+ 
+         logger.warning(
+             "Tool %s returned image content for non-vision model %s/%s; "
+diff --git a/tests/tools/test_computer_use.py b/tests/tools/test_computer_use.py
+index 5b0359503..70402b35d 100644
+--- a/tests/tools/test_computer_use.py
++++ b/tests/tools/test_computer_use.py
+@@ -6,7 +6,7 @@ import json
+ import os
+ import sys
+ from typing import Any, Dict, List, Optional, Tuple
+-from unittest.mock import MagicMock, patch
++from unittest.mock import AsyncMock, MagicMock, patch
+ 
+ import pytest
+ 
+@@ -591,12 +591,13 @@ class TestRunAgentMultimodalHelpers:
+             for p in cleaned["content"]
+         )
+ 
+-    def test_computer_use_image_result_becomes_error_for_text_only_model(self):
++    def test_computer_use_image_result_routed_through_vision_fallback(self):
+         from run_agent import AIAgent
+ 
+         agent = object.__new__(AIAgent)
+         agent.provider = "deepseek"
+         agent.model = "deepseek-v4-pro"
++        agent._computer_use_vision_routing_allowed = True
+         result = {
+             "_multimodal": True,
+             "content": [
+@@ -606,13 +607,21 @@ class TestRunAgentMultimodalHelpers:
+             "text_summary": "screen captured",
+         }
+ 
+-        with patch.object(agent, "_model_supports_vision", return_value=False):
++        fake_vision_json = json.dumps({"analysis": "a terminal window with code"})
++
++        with (
++            patch.object(agent, "_model_supports_vision", return_value=False),
++            patch.object(AIAgent, "_materialize_data_url_for_vision",
++                         return_value=("/tmp/fake.png", None)),
++            patch("tools.vision_tools.vision_analyze_tool",
++                  new=AsyncMock(return_value=fake_vision_json)),
++        ):
+             content = agent._tool_result_content_for_active_model("computer_use", result)
+ 
+-        parsed = json.loads(content)
+-        assert "computer_use returned screenshot/image content" in parsed["error"]
+-        assert parsed["text_summary"] == "screen captured"
+-        assert "image_url" not in content
++        assert isinstance(content, str), "expected text-only content"
++        assert "vision provider" in content
++        assert "terminal window" in content
++        assert "screen captured" in content
+ 
+     def test_computer_use_image_result_preserved_for_vision_model(self):
+         from run_agent import AIAgent
