@@ -1,26 +1,73 @@
 diff --git a/run_agent.py b/run_agent.py
-index f842ce693..94a3911aa 100644
+index dadae7a56..b8c51ce1d 100644
 --- a/run_agent.py
 +++ b/run_agent.py
-@@ -3133,9 +3133,14 @@ class AIAgent:
+@@ -316,6 +316,37 @@ class _StreamErrorEvent(Exception):
+         }
+ 
+ 
++# ── Computer-use vision fallback: module-level cache ──────────────────
++# Shared across _describe_image_for_anthropic_fallback and the
++# computer_use branch of _tool_result_content_for_active_model.
++_COMPUTER_USE_VISION_CACHE: dict[str, str] = {}
++
++
++def _run_async_safely(coro) -> Any:
++    """Run a coroutine from a sync context, guarding against a running loop.
++
++    ``asyncio.run()`` raises ``RuntimeError`` when an event loop is already
++    running (e.g. inside Hermes's async gateway).  This helper detects that
++    case and runs the coroutine in a fresh thread instead, so the call never
++    fails regardless of the caller's async context.
++    """
++    try:
++        loop = asyncio.get_running_loop()
++    except RuntimeError:
++        loop = None
++
++    if loop is None:
++        # No running loop — standard pattern.
++        return asyncio.run(coro)
++
++    # A loop is already running — run the coro in a separate thread so
++    # ``asyncio.run()`` can create its own event loop there.
++    import concurrent.futures
++
++    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
++        return pool.submit(asyncio.run, coro).result()
++
++
+ class AIAgent:
+     """
+     AI Agent with tool calling capabilities.
+@@ -4002,7 +4033,7 @@ class AIAgent:
  
      def _describe_image_for_anthropic_fallback(self, image_url: str, role: str) -> str:
          cache_key = hashlib.sha256(str(image_url or "").encode("utf-8")).hexdigest()
 -        cached = self._anthropic_image_fallback_cache.get(cache_key)
--        if cached:
--            return cached
-+        _cache = getattr(self, "_anthropic_image_fallback_cache", None)
-+        if isinstance(_cache, dict):
-+            cached = _cache.get(cache_key)
-+            if cached:
-+                return cached
-+        else:
-+            _cache = {}
-+            self._anthropic_image_fallback_cache = _cache
++        cached = _COMPUTER_USE_VISION_CACHE.get(cache_key)
+         if cached:
+             return cached
  
-         role_label = {
-             "assistant": "assistant",
-@@ -3345,15 +3350,110 @@ class AIAgent:
+@@ -4025,7 +4056,7 @@ class AIAgent:
+         try:
+             from tools.vision_tools import vision_analyze_tool
+ 
+-            result_json = asyncio.run(
++            result_json = _run_async_safely(
+                 vision_analyze_tool(image_url=vision_source, user_prompt=analysis_prompt)
+             )
+             result = json.loads(result_json) if isinstance(result_json, str) else {}
+@@ -4048,7 +4079,7 @@ class AIAgent:
+                 f"\n[If you need a closer look, use vision_analyze with image_url: {vision_source}]"
+             )
+ 
+-        self._anthropic_image_fallback_cache[cache_key] = note
++        _COMPUTER_USE_VISION_CACHE[cache_key] = note
+         return note
+ 
+     def _model_supports_vision(self) -> bool:
+@@ -4237,15 +4268,107 @@ class AIAgent:
  
          summary = _multimodal_text_summary(result)
          if tool_name == "computer_use":
@@ -79,48 +126,45 @@ index f842ce693..94a3911aa 100644
 +                            image_url = iu.get("url")
 +                        break
 +                if image_url:
-+                    _cache = getattr(self, "_anthropic_image_fallback_cache", {})
 +                    cache_key = hashlib.sha256(str(image_url).encode("utf-8")).hexdigest()
-+                    if isinstance(_cache, dict):
-+                        cached = _cache.get(cache_key)
-+                        if cached:
-+                            image_description = cached
-+                        else:
-+                            vision_source = str(image_url)
-+                            cleanup_path = None
-+                            if vision_source.startswith("data:"):
-+                                vision_source, cleanup_path = (
-+                                    AIAgent._materialize_data_url_for_vision(vision_source)
++                    cached = _COMPUTER_USE_VISION_CACHE.get(cache_key)
++                    if cached:
++                        image_description = cached
++                    else:
++                        vision_source = str(image_url)
++                        cleanup_path = None
++                        if vision_source.startswith("data:"):
++                            vision_source, cleanup_path = (
++                                AIAgent._materialize_data_url_for_vision(vision_source)
++                            )
++                        try:
++                            from tools.vision_tools import vision_analyze_tool
++                            result_json = _run_async_safely(
++                                vision_analyze_tool(
++                                    image_url=vision_source,
++                                    user_prompt=(
++                                        "Describe this desktop screenshot in detail. "
++                                        "Every UI element, its label, spatial layout, "
++                                        "visible text, numbers, buttons, icons, and "
++                                        "their relative positions."
++                                    ),
 +                                )
-+                            try:
-+                                from tools.vision_tools import vision_analyze_tool
-+                                result_json = asyncio.run(
-+                                    vision_analyze_tool(
-+                                        image_url=vision_source,
-+                                        user_prompt=(
-+                                            "Describe this desktop screenshot in detail. "
-+                                            "Every UI element, its label, spatial layout, "
-+                                            "visible text, numbers, buttons, icons, and "
-+                                            "their relative positions."
-+                                        ),
-+                                    )
++                            )
++                            parsed = json.loads(result_json) if isinstance(result_json, str) else {}
++                            desc = (parsed.get("analysis") or "").strip()
++                            if desc:
++                                image_description = (
++                                    "[computer_use screenshot analysed by vision provider:\n"
++                                    + desc
++                                    + "\n]"
 +                                )
-+                                parsed = json.loads(result_json) if isinstance(result_json, str) else {}
-+                                desc = (parsed.get("analysis") or "").strip()
-+                                if desc:
-+                                    image_description = (
-+                                        "[computer_use screenshot analysed by vision provider:\n"
-+                                        + desc
-+                                        + "\n]"
-+                                    )
-+                                    _cache[cache_key] = image_description
-+                                    self._anthropic_image_fallback_cache = _cache
-+                            finally:
-+                                if cleanup_path and cleanup_path.exists():
-+                                    try:
-+                                        os.unlink(cleanup_path)
-+                                    except OSError:
-+                                        pass
++                                _COMPUTER_USE_VISION_CACHE[cache_key] = image_description
++                        finally:
++                            if cleanup_path and cleanup_path.exists():
++                                try:
++                                    os.unlink(cleanup_path)
++                                except OSError:
++                                    pass
 +            except Exception as e:
 +                logger.warning("computer_use vision fallback failed: %s", e)
 +                image_description = summary
@@ -141,19 +185,19 @@ index f842ce693..94a3911aa 100644
          logger.warning(
              "Tool %s returned image content for non-vision model %s/%s; "
 diff --git a/tests/tools/test_computer_use.py b/tests/tools/test_computer_use.py
-index 5b0359503..70402b35d 100644
+index c60a5426f..e3962142a 100644
 --- a/tests/tools/test_computer_use.py
 +++ b/tests/tools/test_computer_use.py
 @@ -6,7 +6,7 @@ import json
  import os
  import sys
- from typing import Any, Dict, List, Optional, Tuple
+ from typing import Any, Dict, List
 -from unittest.mock import MagicMock, patch
 +from unittest.mock import AsyncMock, MagicMock, patch
  
  import pytest
  
-@@ -591,12 +591,13 @@ class TestRunAgentMultimodalHelpers:
+@@ -897,12 +897,13 @@ class TestRunAgentMultimodalHelpers:
              for p in cleaned["content"]
          )
  
@@ -168,7 +212,7 @@ index 5b0359503..70402b35d 100644
          result = {
              "_multimodal": True,
              "content": [
-@@ -606,13 +607,21 @@ class TestRunAgentMultimodalHelpers:
+@@ -912,13 +913,21 @@ class TestRunAgentMultimodalHelpers:
              "text_summary": "screen captured",
          }
  

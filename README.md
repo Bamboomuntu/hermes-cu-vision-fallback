@@ -1,9 +1,10 @@
 ---
 name: computer-use-vision-fallback
 description: Route computer_use screenshots through auxiliary vision provider (Gemini, Claude, etc.) when the main LLM lacks native vision — enables desktop automation with non-vision models like DeepSeek.
-version: 1.0.0
+version: 1.1.0
 author: Timothy Mugote (@tmugote)
 created: 2026-05-29
+updated: 2026-06-08
 license: MIT
 tags: [hermes-patch, computer-use, vision, fallback, deepseek, non-vision-models, desktop-automation]
 related_skills: [macos-computer-use]
@@ -57,11 +58,12 @@ The approval persists across gateway restarts via a flag file at `/tmp/hermes_cu
 
 ### `run_agent.py` — `AIAgent._tool_result_content_for_active_model()`
 
-The `computer_use` branch in this method (which previously returned a hard error for non-vision models) was replaced with the vision fallback pipeline. Three changes:
+The `computer_use` branch in this method (which previously returned a hard error for non-vision models) was replaced with the vision fallback pipeline. Two additional elegance improvements in v1.1.0:
 
 1. **`_tool_result_content_for_active_model`** (primary) — intercepts computer_use multimodal results, checks approval gate, routes through `vision_analyze_tool` if approved
-2. **`_describe_image_for_anthropic_fallback`** — lazy cache init fix (the `_anthropic_image_fallback_cache` dict was never initialized in `__init__`)
-3. **`_anthropic_image_fallback_cache`** — both methods now safely lazy-init via `getattr` instead of bare attribute access
+2. **`_describe_image_for_anthropic_fallback`** — shares the module-level cache with the computer_use handler (no more `getattr` lazy init)
+3. **`_run_async_safely()`** (new helper, module-level) — replaces bare `asyncio.run()` with a running-loop guard that falls back to a thread-pool when an event loop is already active, preventing `RuntimeError` in async gateway contexts
+4. **`_COMPUTER_USE_VISION_CACHE`** (module-level dict) — replaces the brittle `self._anthropic_image_fallback_cache` / `getattr` pattern with a clean module-level cache shared by both code paths
 
 ### `tests/tools/test_computer_use.py`
 
@@ -75,9 +77,9 @@ Test updated from asserting the error message to asserting the vision descriptio
 ## Installation
 
 ```bash
-# 1. Apply the patch to your Hermes installation
+# Apply the patch to your Hermes installation in one command
 cd ~/.hermes/hermes-agent
-# Apply the diff shown in the Patches section below
+curl -sL https://raw.githubusercontent.com/Bamboomuntu/hermes-cu-vision-fallback/main/cu-vision-fallback.patch | git apply
 
 # 2. Configure your auxiliary vision provider (in config.yaml)
 auxiliary:
@@ -160,11 +162,11 @@ MIT — free to use, modify, and distribute. Attribution appreciated but not req
 
 ## Patches
 
-### `run_agent.py` diff
+### Full diff
 
-The full diff for `run_agent.py` is +124 lines. The key section is the replacement of the `computer_use` error branch in `_tool_result_content_for_active_model()` (~line 3347). View with:
+The complete patch file (`cu-vision-fallback.patch`) applies to both `run_agent.py` and `tests/tools/test_computer_use.py`. View the raw patch on GitHub or inspect the local diff:
 
 ```bash
 cd ~/.hermes/hermes-agent
-git diff HEAD -- run_agent.py
+git diff HEAD -- run_agent.py tests/tools/test_computer_use.py
 ```
